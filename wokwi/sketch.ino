@@ -19,6 +19,29 @@ constexpr UBaseType_t PRIO_TEMP     = 3;
 constexpr UBaseType_t PRIO_LINK     = 2;
 constexpr UBaseType_t PRIO_STATUS   = 1;
 
+// ===================== 1b. [SOFIA] PART 2 TEST SETTINGS =====================
+// Change ONLY ACTIVE_WORKLOAD between the normal and stress runs.
+// Everything else below stays fixed so both runs are comparable and repeatable.
+enum Workload : uint8_t {
+  WORKLOAD_NORMAL = 0,
+  WORKLOAD_STRESS = 1
+};
+constexpr Workload ACTIVE_WORKLOAD = WORKLOAD_NORMAL;
+
+constexpr uint32_t TEMP_WORK_US_NORMAL = 1000;  // 1 ms per temperature job
+constexpr uint32_t TEMP_WORK_US_STRESS = 6000;  // 6 ms per temperature job (the one change)
+constexpr uint32_t STATUS_WORK_US      = 5000;  // 5 ms per status job (both runs)
+
+constexpr uint32_t RUN_DURATION_MS  = 1000;     // release jobs for 1,000 ms
+constexpr uint32_t SETTLE_MS        = 100;      // keep observing after the last release
+constexpr uint32_t START_DELAY_MS   = 200;      // time for all tasks to start before t = 0
+constexpr uint32_t STATUS_OFFSET_MS = 0;        // S1 released at 0 ms (prediction)
+constexpr uint32_t TEMP_OFFSET_MS   = 2;        // T1 released at 2 ms (prediction)
+
+// CPU-work calibration. Leave at 0 for the first run: setup() measures it and prints
+// ITERS_PER_MS. Then paste that number here so every later run burns identical work.
+constexpr uint32_t ITERS_PER_MS_OVERRIDE = 0;
+
 // ===================== 2. SHARED DATA TYPES =====================
 enum MsgClass : uint8_t {
   MSG_ROUTINE = 0,
@@ -49,6 +72,12 @@ SemaphoreHandle_t linkItemSem = nullptr;
 portMUX_TYPE idMux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t globalMsgId = 1;
 
+// [SOFIA] Shared release frame, set once in setup() before any task is created
+TickType_t g_baseTick   = 0;  // t = 0 ms for the run
+TickType_t g_runEndTick = 0;  // first tick that is NOT released (base + 1,000 ms)
+uint32_t   g_itersPerMs = 0;  // CPU-work calibration
+int64_t    g_tickEpochUs = 0; // esp_timer value at tick 0 (the two clocks start at different times)
+
 // ===================== 4. SHARED HELPERS =====================
 static inline int64_t nowUs() {
   return esp_timer_get_time();
@@ -66,6 +95,70 @@ void burnCpuIterations(uint32_t iterations) {
   for (volatile uint32_t i = 0; i < iterations; ++i) {
     // Calibrate iterations on Wokwi for 1 ms, 5 ms, etc.
   }
+}
+
+// ---------- [SOFIA] Part 2 helpers ----------
+
+// Converts a FreeRTOS tick to microseconds (1000 Hz -> 1 tick = 1 ms = 1000 us)
+static inline int64_t ticksToUs(TickType_t t) {
+  return static_cast<int64_t>(t) * 1000000LL / configTICK_RATE_HZ;
+}
+
+// Measures how many burn iterations take 1 ms. Fixed ITERATION counts (not a
+// clock-based spin) keep a preempted job's work the same, so preemption shows up
+// as a later finish time.
+void calibrateBurn() {
+  if (ITERS_PER_MS_OVERRIDE > 0) {
+    g_itersPerMs = ITERS_PER_MS_OVERRIDE;
+    return;
+  }
+  const uint32_t trialIters = 200000;
+  const int64_t t0 = nowUs();
+  burnCpuIterations(trialIters);
+  const int64_t dt = nowUs() - t0;
+  g_itersPerMs = (dt > 0) ? static_cast<uint32_t>(static_cast<uint64_t>(trialIters) * 1000ULL / dt) : 1;
+}
+
+// Iterations for a given amount of CPU work in microseconds
+static inline uint32_t workIters(uint32_t workUs) {
+  return static_cast<uint32_t>(static_cast<uint64_t>(g_itersPerMs) * workUs / 1000ULL);
+}
+
+// CPU work for one temperature job under the selected workload
+static inline uint32_t tempWorkUs() {
+  return (ACTIVE_WORKLOAD == WORKLOAD_STRESS) ? TEMP_WORK_US_STRESS : TEMP_WORK_US_NORMAL;
+}
+
+// Blocks until this task's first release (base + offset) and returns that tick,
+// to be used as lastWake for vTaskDelayUntil.
+TickType_t waitForFirstRelease(uint32_t offsetMs) {
+  const TickType_t first = g_baseTick + pdMS_TO_TICKS(offsetMs);
+  const TickType_t now = xTaskGetTickCount();
+  if (static_cast<int32_t>(first - now) > 0) {
+    vTaskDelay(first - now);
+  } else {
+    Serial.printf("WARN,task=%s,late_start_ticks=%ld\n",
+                  pcTaskGetName(nullptr), static_cast<long>(now - first));
+  }
+  return first;
+}
+
+// Converts a tick to the esp_timer timeline used by every other timestamp
+static inline int64_t tickToBoardUs(TickType_t t) {
+  return ticksToUs(t) + g_tickEpochUs;
+}
+
+// Measures the offset between the tick count and esp_timer at a tick edge
+void measureTickEpoch() {
+  const TickType_t t0 = xTaskGetTickCount();
+  while (xTaskGetTickCount() == t0) { }   // wait for the next tick edge (< 1 ms)
+  const int64_t edgeUs = nowUs();
+  g_tickEpochUs = edgeUs - ticksToUs(t0 + 1);
+}
+
+// True while a release still falls inside the 1,000 ms run
+static inline bool releaseInRun(TickType_t releaseTick) {
+  return static_cast<int32_t>(releaseTick - g_runEndTick) < 0;
 }
 
 // Unified helper called by senders (Dina / Chen replay mode)
@@ -88,13 +181,26 @@ bool enqueueForLink(const Message &msg) {
 
 // [DINA] Periodic (20 ms), Priority 3: Read scripted temp, alert on > 8 C crossing
 void TemperatureTask(void *pvParameters) {
-  TickType_t lastWake = xTaskGetTickCount();
+  // [SOFIA] Shared release frame: first job at t = TEMP_OFFSET_MS
+  TickType_t lastWake = waitForFirstRelease(TEMP_OFFSET_MS);
+  uint32_t jobNo = 1;  // [SOFIA] T1, T2, ... for matching release/start/finish
+
   const float scriptedTemps[] = {6.0f, 8.0f, 9.0f, 10.0f, 7.0f};
   size_t idx = 0;
   bool alertArmed = true;
 
   for (;;) {
-    // TODO (Dina): Add calibrated CPU work + job release/start/finish logging
+    // [SOFIA] Stop releasing after 1,000 ms so job counts are fixed (50 jobs)
+    if (!releaseInRun(lastWake)) {
+      vTaskSuspend(nullptr);
+    }
+    // [SOFIA] Scheduled release of this job, on the board clock, for the job log
+    const int64_t releaseUs = tickToBoardUs(lastWake);
+    (void)releaseUs;
+
+    // TODO (Dina): log start, then burnCpuIterations(workIters(tempWorkUs())),
+    //              then log finish. Suggested line per job:
+    //              JOB,task=TEMP,job=<jobNo>,release_us=<releaseUs>,start_us=..,finish_us=..
     float reading = scriptedTemps[idx];
     idx = (idx + 1) % (sizeof(scriptedTemps) / sizeof(scriptedTemps[0]));
 
@@ -106,19 +212,33 @@ void TemperatureTask(void *pvParameters) {
       alertArmed = true;
     }
 
+    jobNo++;
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(TEMP_PERIOD_MS));
   }
 }
 
 // [DINA] Periodic (50 ms), Priority 1: Compute and queue routine status update
 void StatusTask(void *pvParameters) {
-  TickType_t lastWake = xTaskGetTickCount();
+  // [SOFIA] Shared release frame: first job at t = STATUS_OFFSET_MS
+  TickType_t lastWake = waitForFirstRelease(STATUS_OFFSET_MS);
+  uint32_t jobNo = 1;  // [SOFIA] S1, S2, ...
 
   for (;;) {
-    // TODO (Dina): Add calibrated 5 ms CPU work + job release/start/finish logging
+    // [SOFIA] Stop releasing after 1,000 ms so job counts are fixed (20 jobs)
+    if (!releaseInRun(lastWake)) {
+      vTaskSuspend(nullptr);
+    }
+    // [SOFIA] Scheduled release of this job, on the board clock, for the job log
+    const int64_t releaseUs = tickToBoardUs(lastWake);
+    (void)releaseUs;
+
+    // TODO (Dina): log start, then burnCpuIterations(workIters(STATUS_WORK_US)),
+    //              then queue the update and log finish. Suggested line per job:
+    //              JOB,task=STATUS,job=<jobNo>,release_us=<releaseUs>,start_us=..,finish_us=..
     Message m = { nextMessageId(), MSG_ROUTINE, nowUs(), 0.0f };
     enqueueForLink(m);
 
+    jobNo++;
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(STATUS_PERIOD_MS));
   }
 }
@@ -192,6 +312,32 @@ void setup() {
 
   Serial.printf("Cold Storage Monitor Baseline Started | Tick Rate = %d Hz\n", configTICK_RATE_HZ);
 
+  // [SOFIA] Calibrate CPU work before any application task exists
+  calibrateBurn();
+
+  // [SOFIA] One release origin for every periodic task
+  g_baseTick   = xTaskGetTickCount() + pdMS_TO_TICKS(START_DELAY_MS);
+  g_runEndTick = g_baseTick + pdMS_TO_TICKS(RUN_DURATION_MS);
+
+  // [SOFIA] Line up the tick clock with esp_timer, then record the run settings
+  measureTickEpoch();
+  Serial.printf("CLOCK_CHECK,tick_epoch_us=%lld\n", static_cast<long long>(g_tickEpochUs));
+  Serial.printf("RUN_CONFIG,workload=%s,temp_work_us=%lu,status_work_us=%lu,"
+                "run_ms=%lu,settle_ms=%lu,status_offset_ms=%lu,temp_offset_ms=%lu,"
+                "tick_hz=%d,iters_per_ms=%lu,base_tick=%lu,base_us=%lld,policy=%s\n",
+                ACTIVE_WORKLOAD == WORKLOAD_STRESS ? "STRESS" : "NORMAL",
+                static_cast<unsigned long>(tempWorkUs()),
+                static_cast<unsigned long>(STATUS_WORK_US),
+                static_cast<unsigned long>(RUN_DURATION_MS),
+                static_cast<unsigned long>(SETTLE_MS),
+                static_cast<unsigned long>(STATUS_OFFSET_MS),
+                static_cast<unsigned long>(TEMP_OFFSET_MS),
+                configTICK_RATE_HZ,
+                static_cast<unsigned long>(g_itersPerMs),
+                static_cast<unsigned long>(g_baseTick),
+                static_cast<long long>(tickToBoardUs(g_baseTick)),
+                activePolicy == POLICY_FIFO ? "FIFO" : "URGENT_FIRST");
+
   xTaskCreate(ReceiverTask,    "Receiver",    4096, nullptr, PRIO_RECEIVER, nullptr);
   xTaskCreate(TemperatureTask, "Temperature", 4096, nullptr, PRIO_TEMP,     nullptr);
   xTaskCreate(LinkTask,        "Link",        4096, nullptr, PRIO_LINK,     nullptr);
@@ -199,6 +345,19 @@ void setup() {
 }
 
 void loop() {
+  // [SOFIA] Mark the end of the observation window once every job's outcome is known
+  static bool runDoneLogged = false;
+  if (!runDoneLogged) {
+    const TickType_t doneTick = g_runEndTick + pdMS_TO_TICKS(SETTLE_MS);
+    const TickType_t now = xTaskGetTickCount();
+    if (static_cast<int32_t>(doneTick - now) > 0) {
+      vTaskDelay(doneTick - now);
+    }
+    Serial.printf("RUN_DONE,end_tick=%lu,end_us=%lld\n",
+                  static_cast<unsigned long>(xTaskGetTickCount()),
+                  static_cast<long long>(nowUs()));
+    runDoneLogged = true;
+  }
   // Keep Arduino's default loopTask blocked so it does not compete with application tasks
   vTaskDelay(portMAX_DELAY);
 }
