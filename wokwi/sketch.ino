@@ -29,7 +29,7 @@ enum Workload : uint8_t {
 constexpr Workload ACTIVE_WORKLOAD = WORKLOAD_NORMAL;
 
 constexpr uint32_t TEMP_WORK_US_NORMAL = 1000;  // 1 ms per temperature job
-constexpr uint32_t TEMP_WORK_US_STRESS = 16500;  // 16.5 ms per temperature job (the one change)
+constexpr uint32_t TEMP_WORK_US_STRESS = 16500; // 16.5 ms per temperature job (the one change)
 constexpr uint32_t STATUS_WORK_US      = 5000;  // 5 ms per status job (both runs)
 
 constexpr uint32_t RUN_DURATION_MS  = 1000;     // release jobs for 1,000 ms
@@ -88,6 +88,11 @@ uint32_t nextMessageId() {
   uint32_t id = globalMsgId++;
   taskEXIT_CRITICAL(&idMux);
   return id;
+}
+
+// [INSYEE] Reset red alarm LED state cleanly between trials / runs
+void resetAlarmLed() {
+  digitalWrite(ALARM_PIN, LOW);
 }
 
 // Burns real CPU cycles (safe under preemption; do NOT replace with vTaskDelay)
@@ -293,18 +298,30 @@ void ReceiverTask(void *pvParameters) {
   for (;;) {
     if (xQueueReceive(deliveryQueue, &msg, portMAX_DELAY) == pdTRUE) {
       if (msg.msgClass == MSG_URGENT) {
-        digitalWrite(ALARM_PIN, HIGH);
+        digitalWrite(ALARM_PIN, HIGH); // Completion condition: assert red alarm LED
       }
-      int64_t finishUs = nowUs();
-      int64_t responseUs = finishUs - msg.eventTimeUs;
 
-      // TODO (Insyee): Finalize agreed CSV/trace log format
-      Serial.printf("ID=%lu,CLASS=%s,EVENT_US=%lld,FINISH_US=%lld,RESP_US=%lld\n",
-                    static_cast<unsigned long>(msg.id),
-                    msg.msgClass == MSG_URGENT ? "URGENT" : "ROUTINE",
-                    static_cast<long long>(msg.eventTimeUs),
-                    static_cast<long long>(finishUs),
-                    static_cast<long long>(responseUs));
+      const int64_t finishUs   = nowUs();
+      const int64_t responseUs = finishUs - msg.eventTimeUs;
+
+      if (msg.msgClass == MSG_URGENT) {
+        const bool deadlineMet = (responseUs <= URGENT_DEADLINE_US);
+        Serial.printf("MSG,id=%lu,class=URGENT,temp_c=%.1f,event_us=%lld,finish_us=%lld,resp_us=%lld,deadline_us=%lld,met=%d\n",
+                      static_cast<unsigned long>(msg.id),
+                      msg.tempC,
+                      static_cast<long long>(msg.eventTimeUs),
+                      static_cast<long long>(finishUs),
+                      static_cast<long long>(responseUs),
+                      static_cast<long long>(URGENT_DEADLINE_US),
+                      deadlineMet ? 1 : 0);
+      } else {
+        Serial.printf("MSG,id=%lu,class=ROUTINE,temp_c=%.1f,event_us=%lld,finish_us=%lld,resp_us=%lld,deadline_us=NA,met=NA\n",
+                      static_cast<unsigned long>(msg.id),
+                      msg.tempC,
+                      static_cast<long long>(msg.eventTimeUs),
+                      static_cast<long long>(finishUs),
+                      static_cast<long long>(responseUs));
+      }
     }
   }
 }
@@ -313,7 +330,7 @@ void ReceiverTask(void *pvParameters) {
 void setup() {
   Serial.begin(115200);
   pinMode(ALARM_PIN, OUTPUT);
-  digitalWrite(ALARM_PIN, LOW);
+  resetAlarmLed(); // [INSYEE] Ensure LED starts OFF before trial begins
 
   fifoQueue     = xQueueCreate(32, sizeof(Message));
   urgentQueue   = xQueueCreate(16, sizeof(Message));
@@ -369,6 +386,7 @@ void loop() {
     if (static_cast<int32_t>(doneTick - now) > 0) {
       vTaskDelay(doneTick - now);
     }
+    resetAlarmLed(); // [INSYEE] Turn OFF alarm LED at end of trial so consecutive runs start clean
     Serial.printf("RUN_DONE,end_tick=%lu,end_us=%lld\n",
                   static_cast<unsigned long>(xTaskGetTickCount()),
                   static_cast<long long>(nowUs()));
