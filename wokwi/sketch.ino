@@ -29,7 +29,7 @@ enum Workload : uint8_t {
 constexpr Workload ACTIVE_WORKLOAD = WORKLOAD_NORMAL;
 
 constexpr uint32_t TEMP_WORK_US_NORMAL = 1000;  // 1 ms per temperature job
-constexpr uint32_t TEMP_WORK_US_STRESS = 6000;  // 6 ms per temperature job (the one change)
+constexpr uint32_t TEMP_WORK_US_STRESS = 16500;  // 16.5 ms per temperature job (the one change)
 constexpr uint32_t STATUS_WORK_US      = 5000;  // 5 ms per status job (both runs)
 
 constexpr uint32_t RUN_DURATION_MS  = 1000;     // release jobs for 1,000 ms
@@ -194,13 +194,14 @@ void TemperatureTask(void *pvParameters) {
     if (!releaseInRun(lastWake)) {
       vTaskSuspend(nullptr);
     }
+
     // [SOFIA] Scheduled release of this job, on the board clock, for the job log
     const int64_t releaseUs = tickToBoardUs(lastWake);
-    (void)releaseUs;
+    const int64_t startUs   = nowUs();
 
-    // TODO (Dina): log start, then burnCpuIterations(workIters(tempWorkUs())),
-    //              then log finish. Suggested line per job:
-    //              JOB,task=TEMP,job=<jobNo>,release_us=<releaseUs>,start_us=..,finish_us=..
+    // Calibrated CPU work (1 ms normal / 6 ms stress)
+    burnCpuIterations(workIters(tempWorkUs()));
+
     float reading = scriptedTemps[idx];
     idx = (idx + 1) % (sizeof(scriptedTemps) / sizeof(scriptedTemps[0]));
 
@@ -211,6 +212,13 @@ void TemperatureTask(void *pvParameters) {
     } else if (reading <= TEMP_THRESHOLD_C) {
       alertArmed = true;
     }
+
+    const int64_t finishUs = nowUs();
+    Serial.printf("JOB,task=TEMP,job=%lu,release_us=%lld,start_us=%lld,finish_us=%lld\n",
+                  static_cast<unsigned long>(jobNo),
+                  static_cast<long long>(releaseUs),
+                  static_cast<long long>(startUs),
+                  static_cast<long long>(finishUs));
 
     jobNo++;
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(TEMP_PERIOD_MS));
@@ -228,15 +236,23 @@ void StatusTask(void *pvParameters) {
     if (!releaseInRun(lastWake)) {
       vTaskSuspend(nullptr);
     }
+
     // [SOFIA] Scheduled release of this job, on the board clock, for the job log
     const int64_t releaseUs = tickToBoardUs(lastWake);
-    (void)releaseUs;
+    const int64_t startUs   = nowUs();
 
-    // TODO (Dina): log start, then burnCpuIterations(workIters(STATUS_WORK_US)),
-    //              then queue the update and log finish. Suggested line per job:
-    //              JOB,task=STATUS,job=<jobNo>,release_us=<releaseUs>,start_us=..,finish_us=..
+    // Calibrated CPU work (5 ms in both normal and stress runs)
+    burnCpuIterations(workIters(STATUS_WORK_US));
+
     Message m = { nextMessageId(), MSG_ROUTINE, nowUs(), 0.0f };
     enqueueForLink(m);
+
+    const int64_t finishUs = nowUs();
+    Serial.printf("JOB,task=STATUS,job=%lu,release_us=%lld,start_us=%lld,finish_us=%lld\n",
+                  static_cast<unsigned long>(jobNo),
+                  static_cast<long long>(releaseUs),
+                  static_cast<long long>(startUs),
+                  static_cast<long long>(finishUs));
 
     jobNo++;
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(STATUS_PERIOD_MS));
