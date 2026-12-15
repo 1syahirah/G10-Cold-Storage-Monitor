@@ -199,7 +199,7 @@ void TemperatureTask(void *pvParameters) {
     const int64_t releaseUs = tickToBoardUs(lastWake);
     const int64_t startUs   = nowUs();
 
-    // Calibrated CPU work (1 ms normal / 6 ms stress)
+    // Calibrated CPU work (1 ms normal / 16.5 ms stress)
     burnCpuIterations(workIters(tempWorkUs()));
 
     float reading = scriptedTemps[idx];
