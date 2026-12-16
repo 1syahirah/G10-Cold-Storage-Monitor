@@ -5,6 +5,9 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 
+// [CHEN] true = Part 3 replay. false = original Part 2 normal/stress.
+constexpr bool PART3_REPLAY = true;
+
 // ===================== 1. SHARED CONFIGURATION =====================
 constexpr int ALARM_PIN = 4;
 constexpr float TEMP_THRESHOLD_C = 8.0f;
@@ -61,7 +64,9 @@ struct Message {
 };
 
 // ===================== 3. SHARED GLOBALS & HANDLES =====================
-volatile LinkPolicy activePolicy = POLICY_URGENT_FIRST; // Chen toggles for Part 3
+// [CHEN] Only change REPLAY_POLICY between the two Part 3 trials.
+constexpr LinkPolicy REPLAY_POLICY = POLICY_FIFO;
+volatile LinkPolicy activePolicy = PART3_REPLAY ? REPLAY_POLICY : POLICY_URGENT_FIRST;
 
 QueueHandle_t fifoQueue     = nullptr; // Used when activePolicy == POLICY_FIFO
 QueueHandle_t urgentQueue   = nullptr; // Used when activePolicy == POLICY_URGENT_FIRST
@@ -264,6 +269,33 @@ void StatusTask(void *pvParameters) {
   }
 }
 
+// [CHEN] Log in RAM so serial printing cannot delay the next transfer.
+// Index by ID (1..3). Each fresh boot starts with nextMessageId() == 1.
+struct ReplayRecord {
+  Message msg;
+  int64_t linkStartUs, linkFinishUs, receiverUs;
+  uint32_t order;
+  bool queued;
+};
+ReplayRecord records[4] = {};
+const char *const labels[] = {"-", "R1", "R2", "U1"};
+uint32_t delivered = 0;
+
+void ReplayTask(void *) {
+  // A single scripted sender replaces both periodic producers for Part 3.
+  // Use absolute release ticks. Timestamp actual generation, not the target.
+  TickType_t wake = waitForFirstRelease(0);
+  for (unsigned i = 0; i < 3; ++i) {
+    if (i > 0) vTaskDelayUntil(&wake, pdMS_TO_TICKS(2));
+    const bool urgent = (i == 2);
+    Message m = {nextMessageId(), urgent ? MSG_URGENT : MSG_ROUTINE,
+                 nowUs(), urgent ? 9.0f : 0.0f};
+    records[m.id].msg = m;
+    records[m.id].queued = enqueueForLink(m);
+  }
+  vTaskSuspend(nullptr);
+}
+
 // [CHEN HAOMAI] Event-driven, Priority 2: Select next message, wait 10 ms, forward
 void LinkTask(void *pvParameters) {
   Message msg;
@@ -283,8 +315,10 @@ void LinkTask(void *pvParameters) {
       }
 
       if (got == pdTRUE) {
-        // TODO (Chen): Log link start/finish timestamps + add Part 3 replay mode
+        // [CHEN] Finish this transfer before selecting the next message.
+        if (PART3_REPLAY) records[msg.id].linkStartUs = nowUs();
         vTaskDelay(pdMS_TO_TICKS(LINK_DELAY_MS)); // Blocks during simulated transfer
+        if (PART3_REPLAY) records[msg.id].linkFinishUs = nowUs();
         xQueueSend(deliveryQueue, &msg, portMAX_DELAY);
       }
     }
@@ -302,6 +336,12 @@ void ReceiverTask(void *pvParameters) {
       }
 
       const int64_t finishUs   = nowUs();
+      // [CHEN] Keep the same LED action and completion point. Defer replay output.
+      if (PART3_REPLAY) {
+        records[msg.id].receiverUs = finishUs;
+        records[msg.id].order = ++delivered;
+        continue;
+      }
       const int64_t responseUs = finishUs - msg.eventTimeUs;
 
       if (msg.msgClass == MSG_URGENT) {
@@ -326,6 +366,44 @@ void ReceiverTask(void *pvParameters) {
   }
 }
 
+// [CHEN] After a 100 ms observation window, print absolute board times in us.
+// A missing finish is -1. Incomplete urgent actions count as misses after 20 ms.
+void printReplay() {
+  const int64_t base = tickToBoardUs(g_baseTick);
+  const int64_t endUs = nowUs();
+  const char *policy = activePolicy == POLICY_FIFO ? "FIFO" : "URGENT_FIRST";
+  Serial.printf("P3_BEGIN,policy=%s,base_us=%lld,tick_hz=%u,link_ms=%u,deadline_us=%lld\n",
+                policy, (long long)base, (unsigned)configTICK_RATE_HZ,
+                (unsigned)LINK_DELAY_MS, (long long)URGENT_DEADLINE_US);
+  for (unsigned id = 1; id <= 3; ++id) {
+    const ReplayRecord &r = records[id];
+    const int64_t event = r.msg.eventTimeUs;
+    const int64_t resp = r.receiverUs ? r.receiverUs - event : -1;
+    Serial.printf("TRACE,name=%s,id=%u,target_ms=%u,queued=%u,event_us=%lld,"
+                  "link_start_us=%lld,link_finish_us=%lld,finish_us=%lld,"
+                  "resp_us=%lld,order=%u,met=%s\n",
+                  labels[id], id, 2 * (id - 1), (unsigned)r.queued,
+                  (long long)(event ? event : -1),
+                  (long long)(r.linkStartUs ? r.linkStartUs : -1),
+                  (long long)(r.linkFinishUs ? r.linkFinishUs : -1),
+                  (long long)(r.receiverUs ? r.receiverUs : -1),
+                  (long long)resp, (unsigned)r.order,
+                  id != 3 ? "NA" : (resp >= 0 && resp <= URGENT_DEADLINE_US ? "1" : "0"));
+  }
+  Serial.print("ORDER");
+  for (unsigned n = 1; n <= delivered; ++n) {
+    for (unsigned id = 1; id <= 3; ++id) {
+      if (records[id].order == n) Serial.printf(",%s", labels[id]);
+    }
+  }
+  Serial.println();
+  const ReplayRecord &u = records[3];
+  const bool valid = u.msg.id == 3 && endUs >= u.msg.eventTimeUs + URGENT_DEADLINE_US;
+  const bool missed = !u.receiverUs || u.receiverUs - u.msg.eventTimeUs > URGENT_DEADLINE_US;
+  Serial.printf("P3_DONE,delivered=%u,urgent_misses=%d,end_us=%lld\n",
+                (unsigned)delivered, valid ? (int)missed : -1, (long long)endUs);
+}
+
 // ===================== 6. SETUP & LOOP =====================
 void setup() {
   Serial.begin(115200);
@@ -341,6 +419,23 @@ void setup() {
   if (!fifoQueue || !urgentQueue || !routineQueue || !deliveryQueue || !linkItemSem) {
     Serial.println("ERROR: Failed to create RTOS queues/semaphore");
     while (true) { delay(1000); }
+  }
+
+  if (PART3_REPLAY) {
+    if (configTICK_RATE_HZ != 1000) {
+      Serial.println("ERROR: Part 3 needs a 1000 Hz tick.");
+      for (;;) delay(1000);
+    }
+    measureTickEpoch();
+    g_baseTick = xTaskGetTickCount() + pdMS_TO_TICKS(START_DELAY_MS);
+    g_runEndTick = g_baseTick + pdMS_TO_TICKS(100);
+    if (xTaskCreate(ReceiverTask, "Receiver", 4096, nullptr, PRIO_RECEIVER, nullptr) != pdPASS ||
+        xTaskCreate(LinkTask, "Link", 4096, nullptr, PRIO_LINK, nullptr) != pdPASS ||
+        xTaskCreate(ReplayTask, "Replay", 4096, nullptr, PRIO_TEMP, nullptr) != pdPASS) {
+      Serial.println("ERROR: Part 3 task creation failed.");
+      for (;;) delay(1000);
+    }
+    return;
   }
 
   Serial.printf("Cold Storage Monitor Baseline Started | Tick Rate = %d Hz\n", configTICK_RATE_HZ);
@@ -378,6 +473,13 @@ void setup() {
 }
 
 void loop() {
+  if (PART3_REPLAY) {
+    const TickType_t now = xTaskGetTickCount();
+    if (static_cast<int32_t>(g_runEndTick - now) > 0) vTaskDelay(g_runEndTick - now);
+    printReplay();
+    resetAlarmLed();
+    for (;;) vTaskDelay(portMAX_DELAY);
+  }
   // [SOFIA] Mark the end of the observation window once every job's outcome is known
   static bool runDoneLogged = false;
   if (!runDoneLogged) {
