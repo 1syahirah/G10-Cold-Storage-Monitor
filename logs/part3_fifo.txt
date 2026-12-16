@@ -1,0 +1,15 @@
+ESP-ROM:esp32c3-api1-20210207
+Build:Feb  7 2021
+rst:0x1 (POWERON),boot:0xc (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fcd6100,len:0x420
+load:0x403ce000,len:0x90c
+load:0x403d0000,len:0x2370
+entry 0x403ce000
+P3_BEGIN,policy=FIFO,base_us=376684,tick_hz=1000,link_ms=10,deadline_us=20000
+TRACE,name=R1,id=1,target_ms=0,queued=1,event_us=376701,link_start_us=376790,link_finish_us=386696,finish_us=386752,resp_us=10051,order=1,met=NA
+TRACE,name=R2,id=2,target_ms=2,queued=1,event_us=378701,link_start_us=386839,link_finish_us=396696,finish_us=396752,resp_us=18051,order=2,met=NA
+TRACE,name=U1,id=3,target_ms=4,queued=1,event_us=380701,link_start_us=396839,link_finish_us=406696,finish_us=406759,resp_us=26058,order=3,met=0
+ORDER,R1,R2,U1
+P3_DONE,delivered=3,urgent_misses=1,end_us=476698
