@@ -43,7 +43,7 @@ constexpr uint32_t TEMP_OFFSET_MS   = 2;        // T1 released at 2 ms (predicti
 
 // CPU-work calibration. Leave at 0 for the first run: setup() measures it and prints
 // ITERS_PER_MS. Then paste that number here so every later run burns identical work.
-constexpr uint32_t ITERS_PER_MS_OVERRIDE = 0;
+constexpr uint32_t ITERS_PER_MS_OVERRIDE = 2578;
 
 // ===================== 2. SHARED DATA TYPES =====================
 enum MsgClass : uint8_t {
@@ -477,7 +477,7 @@ void loop() {
     const TickType_t now = xTaskGetTickCount();
     if (static_cast<int32_t>(g_runEndTick - now) > 0) vTaskDelay(g_runEndTick - now);
     printReplay();
-    resetAlarmLed();
+  
     for (;;) vTaskDelay(portMAX_DELAY);
   }
   // [SOFIA] Mark the end of the observation window once every job's outcome is known
@@ -488,7 +488,7 @@ void loop() {
     if (static_cast<int32_t>(doneTick - now) > 0) {
       vTaskDelay(doneTick - now);
     }
-    resetAlarmLed(); // [INSYEE] Turn OFF alarm LED at end of trial so consecutive runs start clean
+
     Serial.printf("RUN_DONE,end_tick=%lu,end_us=%lld\n",
                   static_cast<unsigned long>(xTaskGetTickCount()),
                   static_cast<long long>(nowUs()));
