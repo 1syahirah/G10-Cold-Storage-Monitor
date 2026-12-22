@@ -26,8 +26,9 @@ constexpr UBaseType_t PRIO_STATUS   = 1;
 // Change ONLY ACTIVE_WORKLOAD between the normal and stress runs.
 // Everything else below stays fixed so both runs are comparable and repeatable.
 enum Workload : uint8_t {
-  WORKLOAD_NORMAL = 0,
-  WORKLOAD_STRESS = 1
+  WORKLOAD_NORMAL   = 0,
+  WORKLOAD_STRESS   = 1,
+  WORKLOAD_BASELINE = 2
 };
 constexpr Workload ACTIVE_WORKLOAD = WORKLOAD_NORMAL;
 
@@ -136,7 +137,12 @@ static inline uint32_t workIters(uint32_t workUs) {
 
 // CPU work for one temperature job under the selected workload
 static inline uint32_t tempWorkUs() {
+  if (ACTIVE_WORKLOAD == WORKLOAD_BASELINE) return 0;
   return (ACTIVE_WORKLOAD == WORKLOAD_STRESS) ? TEMP_WORK_US_STRESS : TEMP_WORK_US_NORMAL;
+}
+
+static inline uint32_t statusWorkUs() {
+  return (ACTIVE_WORKLOAD == WORKLOAD_BASELINE) ? 0 : STATUS_WORK_US;
 }
 
 // Blocks until this task's first release (base + offset) and returns that tick,
@@ -252,7 +258,7 @@ void StatusTask(void *pvParameters) {
     const int64_t startUs   = nowUs();
 
     // Calibrated CPU work (5 ms in both normal and stress runs)
-    burnCpuIterations(workIters(STATUS_WORK_US));
+    burnCpuIterations(workIters(statusWorkUs()));
 
     Message m = { nextMessageId(), MSG_ROUTINE, nowUs(), 0.0f };
     enqueueForLink(m);
@@ -450,12 +456,14 @@ void setup() {
   // [SOFIA] Line up the tick clock with esp_timer, then record the run settings
   measureTickEpoch();
   Serial.printf("CLOCK_CHECK,tick_epoch_us=%lld\n", static_cast<long long>(g_tickEpochUs));
+  const char *workloadName = (ACTIVE_WORKLOAD == WORKLOAD_STRESS) ? "STRESS"
+                           : (ACTIVE_WORKLOAD == WORKLOAD_BASELINE) ? "BASELINE" : "NORMAL";
   Serial.printf("RUN_CONFIG,workload=%s,temp_work_us=%lu,status_work_us=%lu,"
                 "run_ms=%lu,settle_ms=%lu,status_offset_ms=%lu,temp_offset_ms=%lu,"
                 "tick_hz=%d,iters_per_ms=%lu,base_tick=%lu,base_us=%lld,policy=%s\n",
-                ACTIVE_WORKLOAD == WORKLOAD_STRESS ? "STRESS" : "NORMAL",
+                workloadName,
                 static_cast<unsigned long>(tempWorkUs()),
-                static_cast<unsigned long>(STATUS_WORK_US),
+                static_cast<unsigned long>(statusWorkUs()),
                 static_cast<unsigned long>(RUN_DURATION_MS),
                 static_cast<unsigned long>(SETTLE_MS),
                 static_cast<unsigned long>(STATUS_OFFSET_MS),
